@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "mode": "bakeoff",
+  "referenceText": "Hello, thanks for calling. I'm just looking at the booking form now, so if you could give me your name and the date you'd like, I'll check what's available for you.",
+  "personas": {
+    "narrator": "British woman in her 40s, standard Southern British English (RP) accent, calm, clear and neutral like an exam recording announcer, moderate pace.",
+    "gb-f": "British woman in her 30s, Southern English accent, clear and natural, everyday conversational tone.",
+    "au-m": "Australian man in his 40s, general Australian accent, easy-going and friendly, medium-low pitch."
+  },
+  "items": [
+    {
+      "id": "sample-dialogue",
+      "kind": "section",
+      "title": "Sample: booking a bike",
+      "lines": [
+        {"speaker": "N", "persona": "narrator", "text": "You will hear a man calling a bike hire shop.", "phrases": [{"say": "You will hear a man calling a bike hire shop.", "spelled": false}]},
+        {"speaker": "W", "persona": "gb-f", "text": "Good morning, City Bikes. How can I help?", "phrases": [{"say": "Good morning, City Bikes. How can I help?", "spelled": false}]},
+        {"speaker": "M", "persona": "au-m", "text": "Hi, I'd like to hire two bikes for Saturday, please. My name is Tom Lowe, that's L-O-W-E.", "phrases": [{"say": "Hi, I'd like to hire two bikes for Saturday, please. My name is Tom Lowe, that's L, O, W, E.", "spelled": true}]},
+        {"speaker": "W", "persona": "gb-f", "text": "Lovely. They're 15 pounds each for the day, and we open at 8:30.", "phrases": [{"say": "Lovely. They're 15 pounds each for the day, and we open at 8 30.", "spelled": false}]}
+      ]
+    },
+    {
+      "id": "sample-lines",
+      "kind": "lines",
+      "title": "Sample: examiner lines",
+      "lines": [
+        {"id": "l1", "persona": "gb-f", "text": "Let's talk about where you live. Do you live in a house or a flat?", "say": "Let's talk about where you live. Do you live in a house or a flat?"},
+        {"id": "l2", "persona": "gb-f", "text": "What do you like most about your neighbourhood?", "say": "What do you like most about your neighbourhood?"}
+      ]
+    }
+  ]
+}

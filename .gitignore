@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+out/
+runs/
+*.zip
+*.wav
+*.mp3
+# script content never goes here: packs come from a private dataset
+packs/
