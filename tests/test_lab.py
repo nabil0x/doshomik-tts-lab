@@ -103,3 +103,24 @@ def test_loads_a_pack_zip(tmp_path):
     with zipfile.ZipFile(z, "w") as f:
         f.write(SAMPLE, "bakeoff.json")
     assert load_pack(z).item("sample-lines").kind == "lines"
+
+
+def _lab_module():
+    import importlib.machinery
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[1] / "lab"
+    loader = importlib.machinery.SourceFileLoader("lab_cli", str(path))
+    spec = importlib.util.spec_from_loader("lab_cli", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def test_lab_writes_the_settings_cell():
+    lab = _lab_module()
+    nb = lab.build_notebook({"MODE": "generate", "GENERATE_ENGINE": "dia2", "ITEMS": "a,b", "REF": "abc"})
+    src = nb["cells"][1]["source"]
+    assert '"GENERATE_ENGINE": "dia2"' in src and '"REF": "abc"' in src
+    assert src.count("SETTINGS = {") == 1 and "globals().update(SETTINGS)" in src
+    compile(src, "settings", "exec")

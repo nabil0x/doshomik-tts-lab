@@ -8,3 +8,4 @@ runs/
 *.mp3
 # script content never goes here: packs come from a private dataset
 packs/
+.kaggle-build/

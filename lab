@@ -1,0 +1,438 @@
+#!/usr/bin/env python3
+"""
+lab: run the whole TTS workflow from your computer with scripts only.
+Kaggle does the GPU work; this script packs, uploads, starts, waits and downloads.
+
+First time:
+  ./lab setup                         install the Kaggle CLI
+  ./lab doctor                        check Kaggle login, site repo, tools
+
+Everything in one go:
+  ./lab go bakeoff  --site ../IELTS   pack -> private dataset -> run on Kaggle -> wait -> download
+  ./lab go generate --site ../IELTS --engine qwen --voices runs/bakeoff-<time>/voices
+  ./lab import runs/generate-<time>/qwen-audio.zip --site ../IELTS [--dry-run]
+
+Or step by step:
+  ./lab pack bakeoff|full --site ../IELTS     export a pack from the site repo (private: test scripts)
+  ./lab upload bakeoff|full                    create/update the PRIVATE Kaggle dataset with it
+  ./lab voices-upload DIR                      upload picked voices (DIR/<persona>.wav + .txt) as a private dataset
+  ./lab run bakeoff  [--engines "qwen dia2"] [--candidates 3]
+  ./lab run generate [--engine qwen] [--items a,b] [--threshold 0.15] [--with-voices]
+  ./lab status bakeoff|generate
+  ./lab wait   bakeoff|generate
+  ./lab fetch  bakeoff|generate                download outputs to runs/<mode>-<time>/
+  ./lab pick   runs/<dir> PERSONA TAKE         use another voice take from a bake-off
+
+Kaggle login: ~/.kaggle/kaggle.json, or KAGGLE_USERNAME + KAGGLE_KEY
+(Kaggle > Settings > API > Create New Token). The account must be phone
+verified to use GPUs and internet in notebooks.
+Add --dry-run to any Kaggle command to print what would run.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import zipfile
+from datetime import datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PACKS = HERE / "packs"
+RUNS = HERE / "runs"
+BUILD = HERE / ".kaggle-build"
+NOTEBOOK = HERE / "notebooks" / "kaggle.ipynb"
+REPO_URL = "https://github.com/nabil0x/doshomik-tts-lab"
+DATASET = {"bakeoff": "doshomik-tts-pack-bakeoff", "full": "doshomik-tts-pack-full"}
+VOICES_DATASET = "doshomik-tts-voices"
+KERNEL = {"bakeoff": "doshomik-tts-lab-bakeoff", "generate": "doshomik-tts-lab-generate"}
+PACK_FOR = {"bakeoff": "bakeoff", "generate": "full"}
+DRY = False
+
+
+def say(msg: str) -> None:
+    print(f"\033[1m==>\033[0m {msg}", flush=True)
+
+
+def die(msg: str) -> None:
+    sys.exit(f"error: {msg}")
+
+
+def run(cmd: list[str], *, cwd: Path | None = None, capture: bool = False, kaggle: bool = False) -> str:
+    shown = " ".join(cmd)
+    if DRY and kaggle:
+        print(f"[dry-run] {shown}")
+        return ""
+    proc = subprocess.run(cmd, cwd=cwd, text=True, capture_output=capture)
+    if proc.returncode != 0:
+        if capture:
+            sys.stderr.write((proc.stdout or "") + (proc.stderr or ""))
+        die(f"command failed ({proc.returncode}): {shown}")
+    return proc.stdout if capture else ""
+
+
+# ── Kaggle account ────────────────────────────────────────────
+def kaggle_cli() -> str:
+    exe = shutil.which("kaggle")
+    if not exe:
+        die("Kaggle CLI not found. Run ./lab setup")
+    return exe
+
+
+def kaggle_user() -> str:
+    if os.environ.get("KAGGLE_USERNAME"):
+        return os.environ["KAGGLE_USERNAME"]
+    cfg = Path(os.environ.get("KAGGLE_CONFIG_DIR", Path.home() / ".kaggle")) / "kaggle.json"
+    if cfg.exists():
+        return json.loads(cfg.read_text())["username"]
+    if DRY:
+        return "your-kaggle-user"
+    die("No Kaggle login. Put kaggle.json in ~/.kaggle/ (chmod 600) or set KAGGLE_USERNAME and KAGGLE_KEY.")
+    return ""
+
+
+def kaggle(*args: str, capture: bool = False) -> str:
+    return run([kaggle_cli() if not DRY else "kaggle", *args], capture=capture, kaggle=True)
+
+
+# ── Commands ──────────────────────────────────────────────────
+def cmd_setup(_):
+    if shutil.which("kaggle"):
+        say("Kaggle CLI already installed: " + run(["kaggle", "--version"], capture=True).strip())
+        return
+    if shutil.which("uv"):
+        run(["uv", "tool", "install", "kaggle"])
+    elif shutil.which("pipx"):
+        run(["pipx", "install", "kaggle"])
+    else:
+        run([sys.executable, "-m", "pip", "install", "--user", "-U", "kaggle"])
+    say("Installed. If `kaggle` is not found, add ~/.local/bin to PATH. Then run ./lab doctor")
+
+
+def cmd_doctor(args):
+    ok = True
+
+    def check(cond: bool, good: str, bad: str):
+        nonlocal ok
+        print(("  ok   " if cond else "  FAIL ") + (good if cond else bad))
+        ok &= cond
+
+    check(sys.version_info >= (3, 10), f"Python {sys.version.split()[0]}", "Python 3.10+ needed")
+    check(bool(shutil.which("kaggle")), "Kaggle CLI found", "Kaggle CLI missing: ./lab setup")
+    cfg = Path(os.environ.get("KAGGLE_CONFIG_DIR", Path.home() / ".kaggle")) / "kaggle.json"
+    has_login = bool(os.environ.get("KAGGLE_USERNAME") and os.environ.get("KAGGLE_KEY")) or cfg.exists()
+    check(has_login, "Kaggle login found", "No Kaggle login: Kaggle > Settings > API > Create New Token -> ~/.kaggle/kaggle.json")
+    if cfg.exists():
+        check(oct(cfg.stat().st_mode)[-3:] == "600", "kaggle.json is private (600)", f"run: chmod 600 {cfg}")
+    if has_login and shutil.which("kaggle"):
+        proc = subprocess.run(["kaggle", "datasets", "list", "--mine", "-v"], capture_output=True, text=True)
+        check(proc.returncode == 0, "Kaggle API reachable", "Kaggle API call failed: " + (proc.stderr or proc.stdout).strip()[:200])
+    site = Path(args.site) if args.site else None
+    if site:
+        check((site / "scripts" / "tts-pack" / "export.py").exists(), f"site repo at {site}", f"{site} has no scripts/tts-pack/export.py")
+        check(bool(shutil.which("npm")), "npm found (speaking lines)", "npm missing (needed for npm run speaking:lines)")
+    head = subprocess.run(["git", "-C", str(HERE), "status", "--porcelain", "--", "tts_lab", "scripts", "notebooks"], capture_output=True, text=True)
+    check(not head.stdout.strip(), "lab code committed (Kaggle runs the pushed code)", "local lab changes are not pushed: Kaggle runs the GitHub version")
+    print("All good." if ok else "Fix the FAIL lines above.")
+    sys.exit(0 if ok else 1)
+
+
+def cmd_pack(args):
+    site = Path(args.site or os.environ.get("DOSHOMIK_SITE", "")).resolve()
+    export = site / "scripts" / "tts-pack" / "export.py"
+    if not export.exists():
+        die(f"--site must point at the Doshomik IELTS repo (missing {export})")
+    say("Writing Dot lines (npm run speaking:lines)")
+    run(["npm", "run", "-s", "speaking:lines"], cwd=site)
+    say(f"Exporting {args.mode} pack")
+    run([sys.executable, str(export), args.mode], cwd=site)
+    src = site / "scripts" / "out" / f"tts-pack-{args.mode}.zip"
+    PACKS.mkdir(exist_ok=True)
+    shutil.copy(src, PACKS / src.name)
+    say(f"Pack ready: {PACKS / src.name} (private: contains test scripts; packs/ is git-ignored)")
+
+
+def _dataset_dir(slug: str, title: str, files: list[Path], subdir: str | None = None) -> Path:
+    d = BUILD / "datasets" / slug
+    shutil.rmtree(d, ignore_errors=True)
+    target = d / subdir if subdir else d
+    target.mkdir(parents=True)
+    for f in files:
+        shutil.copy(f, target / f.name)
+    meta = {"title": title, "id": f"{kaggle_user()}/{slug}", "licenses": [{"name": "other"}]}
+    (d / "dataset-metadata.json").write_text(json.dumps(meta, indent=1))
+    return d
+
+
+def _push_dataset(d: Path, slug: str) -> None:
+    ref = f"{kaggle_user()}/{slug}"
+    exists = subprocess.run(["kaggle", "datasets", "status", ref], capture_output=True, text=True).returncode == 0 if not DRY else False
+    if exists:
+        kaggle("datasets", "version", "-p", str(d), "-m", f"update {datetime.now():%Y-%m-%d %H:%M}", "-r", "zip", "-q")
+    else:
+        kaggle("datasets", "create", "-p", str(d), "-r", "zip", "-q")  # private unless --public
+    say(f"Dataset {ref} uploaded (private). Kaggle needs a minute to process it.")
+    if not DRY:
+        for _ in range(30):
+            out = subprocess.run(["kaggle", "datasets", "status", ref], capture_output=True, text=True).stdout.strip()
+            if "ready" in out.lower():
+                return
+            time.sleep(10)
+        print("  (still processing; `./lab run` may need to wait a little)")
+
+
+def cmd_upload(args):
+    zip_path = PACKS / f"tts-pack-{args.mode}.zip"
+    if not zip_path.exists():
+        die(f"No {zip_path}. Run ./lab pack {args.mode} --site <site repo> first.")
+    slug = DATASET[args.mode]
+    _push_dataset(_dataset_dir(slug, f"Doshomik TTS pack ({args.mode})", [zip_path]), slug)
+
+
+def cmd_voices_upload(args):
+    src = Path(args.dir)
+    wavs = [w for w in sorted(src.glob("*.wav")) if w.with_suffix(".txt").exists()]
+    if not wavs:
+        die(f"No <persona>.wav + <persona>.txt pairs in {src}")
+    files = wavs + [w.with_suffix(".txt") for w in wavs]
+    _push_dataset(_dataset_dir(VOICES_DATASET, "Doshomik TTS voices", files), VOICES_DATASET)
+
+
+def lab_ref() -> str:
+    """The pushed commit Kaggle should run (falls back to main)."""
+    proc = subprocess.run(["git", "-C", str(HERE), "rev-parse", "HEAD"], capture_output=True, text=True)
+    sha = proc.stdout.strip()
+    if not sha:
+        return "main"
+    remote = subprocess.run(["git", "-C", str(HERE), "branch", "-r", "--contains", sha], capture_output=True, text=True).stdout
+    if not remote.strip():
+        print("  note: your local commit is not pushed; Kaggle will run origin/main")
+        return "main"
+    return sha
+
+
+def build_notebook(settings: dict) -> dict:
+    nb = json.loads(NOTEBOOK.read_text())
+    cell = nb["cells"][1]
+    src = cell["source"] if isinstance(cell["source"], str) else "".join(cell["source"])
+    start, end = src.index("SETTINGS = {"), src.index("}\n", src.index("SETTINGS = {")) + 2
+    body = "SETTINGS = " + json.dumps(settings, indent=4) + "\n"
+    cell["source"] = src[:start] + body + src[end:]
+    return nb
+
+
+def cmd_run(args):
+    mode = args.mode
+    user = kaggle_user()
+    settings = {
+        "MODE": mode,
+        "ENGINES": args.engines,
+        "GENERATE_ENGINE": args.engine,
+        "CANDIDATES": args.candidates,
+        "RETRIES": args.retries,
+        "THRESHOLD": args.threshold,
+        "ITEMS": args.items or "",
+        "REPO": REPO_URL,
+        "REF": args.ref or lab_ref(),
+    }
+    kdir = BUILD / "kernels" / KERNEL[mode]
+    shutil.rmtree(kdir, ignore_errors=True)
+    kdir.mkdir(parents=True)
+    (kdir / "notebook.ipynb").write_text(json.dumps(build_notebook(settings), indent=1))
+    sources = [f"{user}/{DATASET[PACK_FOR[mode]]}"]
+    if mode == "generate" and args.with_voices:
+        sources.append(f"{user}/{VOICES_DATASET}")
+    meta = {
+        "id": f"{user}/{KERNEL[mode]}",
+        "title": KERNEL[mode],
+        "code_file": "notebook.ipynb",
+        "language": "python",
+        "kernel_type": "notebook",
+        "is_private": True,
+        "enable_gpu": True,
+        "enable_tpu": False,
+        "enable_internet": True,
+        "machine_shape": "NvidiaTeslaT4",
+        "dataset_sources": sources,
+        "competition_sources": [],
+        "kernel_sources": [],
+        "model_sources": [],
+    }
+    (kdir / "kernel-metadata.json").write_text(json.dumps(meta, indent=1))
+    say(f"Starting {mode} on Kaggle ({json.dumps({k: v for k, v in settings.items() if k not in ('REPO',)})})")
+    kaggle("kernels", "push", "-p", str(kdir))
+    say(f"Running: https://www.kaggle.com/code/{user}/{KERNEL[mode]}  (./lab wait {mode})")
+
+
+def kernel_status(mode: str) -> str:
+    out = kaggle("kernels", "status", f"{kaggle_user()}/{KERNEL[mode]}", capture=True)
+    m = re.search(r'status "?([A-Za-z_.]+)"?', out or "")
+    return (m.group(1) if m else (out or "unknown").strip()).split(".")[-1].lower()
+
+
+def cmd_status(args):
+    print(kernel_status(args.mode))
+
+
+def cmd_wait(args):
+    if DRY:
+        kaggle("kernels", "status", f"{kaggle_user()}/{KERNEL[args.mode]}")
+        return
+    started, last = time.time(), ""
+    while True:
+        status = kernel_status(args.mode)
+        if status != last:
+            say(f"{args.mode}: {status} ({(time.time() - started) / 60:.0f} min)")
+            last = status
+        if status in {"complete", "error", "cancelacknowledged", "cancelrequested"}:
+            break
+        time.sleep(args.every)
+    if status != "complete":
+        say("The run did not finish cleanly; ./lab fetch still downloads its log.")
+
+
+def cmd_fetch(args):
+    dest = Path(args.to) if args.to else RUNS / f"{args.mode}-{datetime.now():%Y%m%d-%H%M}"
+    if DRY:
+        kaggle("kernels", "output", f"{kaggle_user()}/{KERNEL[args.mode]}", "-p", str(dest))
+        return
+    dest.mkdir(parents=True, exist_ok=True)
+    kaggle("kernels", "output", f"{kaggle_user()}/{KERNEL[args.mode]}", "-p", str(dest))
+    results = dest / "bakeoff-results.zip"
+    if results.exists():
+        with zipfile.ZipFile(results) as z:
+            z.extractall(dest / "results")
+        say(f"Open {dest / 'results' / 'compare.html'}")
+    for z in sorted(dest.glob("*-audio.zip")):
+        say(f"Audio for the site: {z}  ->  ./lab import {z} --site <site repo> --dry-run")
+    for s in sorted(dest.glob("summary-*.json")):
+        d = json.loads(s.read_text())
+        print(f"  {d['engine']}: {d['rendered']}/{d['units']} units in {d['minutes']} min, missing: {list(d['missing']) or 'none'}")
+    logs = sorted(dest.glob("*.log"))
+    if logs:
+        print(f"  log: {logs[0]}")
+    say(f"Downloaded to {dest}")
+    return dest
+
+
+def cmd_pick(args):
+    vdir = Path(args.run) / "results" / "voices"
+    if not vdir.exists():
+        vdir = Path(args.run) / "voices"
+    src = vdir / "candidates" / f"{args.persona}-{args.take}.wav"
+    if not src.exists():
+        die(f"No take {src}")
+    shutil.copy(src, vdir / f"{args.persona}.wav")
+    say(f"{args.persona}: now using take {args.take}. Upload with: ./lab voices-upload {vdir}")
+
+
+def cmd_import(args):
+    site = Path(args.site or os.environ.get("DOSHOMIK_SITE", "")).resolve()
+    script = site / "scripts" / "tts-pack" / "import.py"
+    if not script.exists():
+        die(f"--site must point at the Doshomik IELTS repo (missing {script})")
+    cmd = [sys.executable, str(script), str(Path(args.zip).resolve())]
+    if args.dry:
+        cmd.append("--dry-run")
+    if args.include_flagged:
+        cmd.append("--include-flagged")
+    run(cmd, cwd=site)
+
+
+def cmd_go(args):
+    pack_mode = PACK_FOR[args.mode]
+    cmd_pack(argparse.Namespace(mode=pack_mode, site=args.site))
+    cmd_upload(argparse.Namespace(mode=pack_mode))
+    if args.mode == "generate" and args.voices:
+        cmd_voices_upload(argparse.Namespace(dir=args.voices))
+        args.with_voices = True
+    cmd_run(args)
+    if DRY:
+        return
+    time.sleep(30)
+    cmd_wait(argparse.Namespace(mode=args.mode, every=60))
+    cmd_fetch(argparse.Namespace(mode=args.mode, to=None))
+
+
+def main() -> None:
+    global DRY
+    parser = argparse.ArgumentParser(prog="lab", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--dry-run", dest="dry", action="store_true", help="print Kaggle commands (import: copy nothing)")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    _add = sub.add_parser
+    sub.add_parser = lambda *a, **k: _add(*a, parents=[common], **k)  # every command takes --dry-run
+
+    sub.add_parser("setup").set_defaults(fn=cmd_setup)
+    p = sub.add_parser("doctor")
+    p.add_argument("--site", default=os.environ.get("DOSHOMIK_SITE"))
+    p.set_defaults(fn=cmd_doctor)
+
+    p = sub.add_parser("pack")
+    p.add_argument("mode", choices=["bakeoff", "full"])
+    p.add_argument("--site", default=os.environ.get("DOSHOMIK_SITE"))
+    p.set_defaults(fn=cmd_pack)
+
+    p = sub.add_parser("upload")
+    p.add_argument("mode", choices=["bakeoff", "full"])
+    p.set_defaults(fn=cmd_upload)
+
+    p = sub.add_parser("voices-upload")
+    p.add_argument("dir")
+    p.set_defaults(fn=cmd_voices_upload)
+
+    def run_options(p):
+        p.add_argument("--engines", default="qwen dia2", help='bake-off engines, e.g. "qwen dia2 moss"')
+        p.add_argument("--engine", default="qwen", help="generate: engine to use")
+        p.add_argument("--candidates", type=int, default=1)
+        p.add_argument("--retries", type=int, default=0)
+        p.add_argument("--threshold", type=float, default=0.15)
+        p.add_argument("--items", default="")
+        p.add_argument("--ref", default="", help="lab commit/branch to run (default: your pushed HEAD)")
+        p.add_argument("--with-voices", action="store_true", help="generate: attach the voices dataset")
+
+    p = sub.add_parser("run")
+    p.add_argument("mode", choices=["bakeoff", "generate"])
+    run_options(p)
+    p.set_defaults(fn=cmd_run)
+
+    for name, fn in (("status", cmd_status), ("wait", cmd_wait), ("fetch", cmd_fetch)):
+        p = sub.add_parser(name)
+        p.add_argument("mode", choices=["bakeoff", "generate"])
+        if name == "wait":
+            p.add_argument("--every", type=int, default=60)
+        if name == "fetch":
+            p.add_argument("--to")
+        p.set_defaults(fn=fn)
+
+    p = sub.add_parser("pick")
+    p.add_argument("run")
+    p.add_argument("persona")
+    p.add_argument("take", type=int)
+    p.set_defaults(fn=cmd_pick)
+
+    p = sub.add_parser("import")
+    p.add_argument("zip")
+    p.add_argument("--site", default=os.environ.get("DOSHOMIK_SITE"))
+    p.add_argument("--include-flagged", action="store_true")
+    p.set_defaults(fn=cmd_import)
+
+    p = sub.add_parser("go")
+    p.add_argument("mode", choices=["bakeoff", "generate"])
+    p.add_argument("--site", default=os.environ.get("DOSHOMIK_SITE"))
+    p.add_argument("--voices", help="generate: folder of picked voices to upload and use")
+    run_options(p)
+    p.set_defaults(fn=cmd_go)
+
+    args = parser.parse_args()
+    DRY = args.dry and args.cmd != "import"
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

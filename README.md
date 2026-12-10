@@ -28,20 +28,58 @@ Voices are **designed from text descriptions** (no real person is cloned),
 and every engine clones the same designed clip, so a persona sounds the same
 across models.
 
-## Run on Kaggle
+## Quick start: scripts only
+
+Kaggle does the GPU work; `./lab` on your computer packs, uploads, starts the
+run, waits and downloads. You never open the Kaggle website after setup.
+
+```bash
+git clone https://github.com/nabil0x/doshomik-tts-lab && cd doshomik-tts-lab
+./lab setup                                   # installs the Kaggle CLI
+# Kaggle > Settings > API > Create New Token, then:
+mkdir -p ~/.kaggle && mv ~/Downloads/kaggle.json ~/.kaggle/ && chmod 600 ~/.kaggle/kaggle.json
+./lab doctor --site ../IELTS                  # ../IELTS = your clone of the Doshomik IELTS repo
+
+# 1. Compare models (about 30-60 min on Kaggle)
+./lab go bakeoff --site ../IELTS              # add --engines "qwen dia2 moss" --candidates 3
+#    -> runs/bakeoff-<time>/results/compare.html
+
+# 2. Optional: choose other voice takes, then render everything with the winner
+./lab pick runs/bakeoff-<time> gb-f 2
+./lab go generate --site ../IELTS --engine qwen --voices runs/bakeoff-<time>/results/voices
+#    -> runs/generate-<time>/qwen-audio.zip
+
+# 3. Copy the checked audio into the site repo
+./lab import runs/generate-<time>/qwen-audio.zip --site ../IELTS --dry-run
+./lab import runs/generate-<time>/qwen-audio.zip --site ../IELTS
+```
+
+Set `DOSHOMIK_SITE=../IELTS` once to skip `--site`. Every Kaggle command
+takes `--dry-run`. The step-by-step commands (`pack`, `upload`,
+`voices-upload`, `run`, `status`, `wait`, `fetch`) are listed in `./lab --help`.
+
+What `./lab` creates on Kaggle, all **private**:
+
+| Kaggle item | Contents |
+|---|---|
+| dataset `doshomik-tts-pack-bakeoff` / `-full` | the pack zip (test scripts) |
+| dataset `doshomik-tts-voices` | the voices you picked (`--voices`) |
+| notebook `doshomik-tts-lab-bakeoff` / `-generate` | `notebooks/kaggle.ipynb` with your settings, GPU T4 x2, internet on |
+
+The notebook clones this repository at your **pushed** commit, so push lab
+changes before `./lab run` (`./lab doctor` warns you). A full generation
+takes a few hours; split it with `--items` if it nears Kaggle's 12-hour
+limit. The Kaggle account must be phone verified to use GPUs and internet.
+
+## Run on Kaggle by hand
 
 1. In the main repo: `python3 scripts/tts-pack/export.py bakeoff` (or `full`),
    then upload `scripts/out/tts-pack-*.zip` to Kaggle as a **private** dataset.
-2. Kaggle → New notebook → File → Import notebook → this repo's
-   `notebooks/kaggle.ipynb` (or paste its cells).
+2. Kaggle → New notebook → File → Import notebook → `notebooks/kaggle.ipynb`.
 3. Settings: Accelerator **GPU T4 x2**, Internet **On**. Add Input → your dataset.
-4. Set `MODE` in the first cell and Run all. Download the zip at the end.
+4. Edit `SETTINGS` in the first cell and Run all. Download the zip at the end.
 
-Bake-off output: `bakeoff-results.zip` → open `compare.html`.
-Generate output: `run/<engine>-audio.zip` → in the main repo run
-`python3 scripts/tts-pack/import.py <zip>`.
-
-## Commands
+## Lab commands (inside Kaggle or any CUDA machine)
 
 ```bash
 bash scripts/setup.sh core qwen whisper dia2      # moss: experimental
