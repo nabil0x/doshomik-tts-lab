@@ -12,6 +12,10 @@ Everything in one go:
   ./lab go generate --site ../IELTS --engine qwen --voices runs/bakeoff-<time>/voices
   ./lab import runs/generate-<time>/qwen-audio.zip --site ../IELTS [--dry-run]
 
+Inside a Kaggle notebook (attach the private pack dataset first):
+  !./lab here bakeoff [--engines "qwen dia2 moss"]
+  !./lab here generate --engine qwen [--voices DIR]
+
 Or step by step:
   ./lab pack bakeoff|full --site ../IELTS     export a pack from the site repo (private: test scripts)
   ./lab upload bakeoff|full                    create/update the PRIVATE Kaggle dataset with it
@@ -146,6 +150,10 @@ def cmd_pack(args):
     site = Path(args.site or os.environ.get("DOSHOMIK_SITE", "")).resolve()
     export = site / "scripts" / "tts-pack" / "export.py"
     if not export.exists():
+        if Path("/kaggle").exists():
+            die("You are inside Kaggle, where the private site repo is not available.\n"
+                "  On Kaggle use:   ./lab here bakeoff      (attach the private pack dataset to this notebook first)\n"
+                "  On your computer: ./lab go bakeoff --site <path to your IELTS clone>")
         die(f"--site must point at the Doshomik IELTS repo (missing {export})")
     say("Writing Dot lines (npm run speaking:lines)")
     run(["npm", "run", "-s", "speaking:lines"], cwd=site)
@@ -344,6 +352,41 @@ def cmd_import(args):
     run(cmd, cwd=site)
 
 
+def find_pack(given: str | None) -> str:
+    if given:
+        return given
+    import glob
+
+    for pattern in ("/kaggle/input/**/bakeoff.json", "/kaggle/input/**/full.json", "/kaggle/input/**/tts-pack-*.zip", str(PACKS / "tts-pack-*.zip")):
+        found = sorted(glob.glob(pattern, recursive=True))
+        if found:
+            return found[0]
+    die("No pack found. Attach the private pack dataset (Kaggle: Add Input) or pass --pack PATH.")
+    return ""
+
+
+def cmd_here(args):
+    """Run on this machine's GPU (a Kaggle notebook, or any CUDA box)."""
+    pack = find_pack(args.pack)
+    if pack.endswith(".zip"):  # /kaggle/input is read-only: extract into the output folder's parent
+        target = Path(args.out).parent / "pack"
+        with zipfile.ZipFile(pack) as z:
+            z.extractall(target)
+        pack = str(target)
+    engines = args.engines if args.mode == "bakeoff" else args.engine
+    parts = ["core", "qwen", "whisper"] + [e for e in ("dia2", "moss") if e in engines.split()]
+    say(f"Installing: {' '.join(parts)}")
+    run(["bash", str(HERE / "scripts" / "setup.sh"), *parts])
+    env = {**os.environ, "CANDIDATES": str(args.candidates), "THRESHOLD": str(args.threshold), "ITEMS": args.items or "",
+           "VOICES_FROM": args.voices or "", "RETRIES": str(args.retries or (2 if args.mode == "generate" else 0))}
+    script = "bakeoff.sh" if args.mode == "bakeoff" else "generate.sh"
+    cmd = ["bash", str(HERE / "scripts" / script), pack, args.out, *engines.split()]
+    say(" ".join(cmd))
+    if subprocess.run(cmd, env=env).returncode != 0:
+        die(f"{script} failed (see the log above)")
+    say(f"Done. Results next to {args.out} (bakeoff-results.zip) or in it (<engine>-audio.zip)")
+
+
 def cmd_go(args):
     pack_mode = PACK_FOR[args.mode]
     cmd_pack(argparse.Namespace(mode=pack_mode, site=args.site))
@@ -421,6 +464,14 @@ def main() -> None:
     p.add_argument("--site", default=os.environ.get("DOSHOMIK_SITE"))
     p.add_argument("--include-flagged", action="store_true")
     p.set_defaults(fn=cmd_import)
+
+    p = sub.add_parser("here", help="run on this machine's GPU, e.g. inside a Kaggle notebook")
+    p.add_argument("mode", choices=["bakeoff", "generate"])
+    p.add_argument("--pack", help="pack file, folder or zip (default: found under /kaggle/input or packs/)")
+    p.add_argument("--out", default="/kaggle/working/run" if Path("/kaggle/working").exists() else str(RUNS / "local"))
+    p.add_argument("--voices", help="folder of <persona>.wav + .txt to reuse")
+    run_options(p)
+    p.set_defaults(fn=cmd_here)
 
     p = sub.add_parser("go")
     p.add_argument("mode", choices=["bakeoff", "generate"])

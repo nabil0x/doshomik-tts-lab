@@ -71,6 +71,21 @@ changes before `./lab run` (`./lab doctor` warns you). A full generation
 takes a few hours; split it with `--items` if it nears Kaggle's 12-hour
 limit. The Kaggle account must be phone verified to use GPUs and internet.
 
+## Run inside a Kaggle notebook
+
+If you work in a Kaggle notebook instead of your computer, the private site
+repo is not there, so `./lab go` cannot pack. Upload the pack once (from your
+computer: `./lab pack bakeoff --site ../IELTS && ./lab upload bakeoff`, or by
+hand as a private dataset), attach it with **Add Input**, set GPU T4 x2 and
+Internet on, then in a cell:
+
+```
+!git clone -q https://github.com/nabil0x/doshomik-tts-lab && cd doshomik-tts-lab && ./lab here bakeoff --engines "qwen dia2 moss"
+```
+
+Results: `/kaggle/working/bakeoff-results.zip` (open `compare.html` inside).
+Generate the same way: `./lab here generate --engine qwen` with the full pack attached.
+
 ## Run on Kaggle by hand
 
 1. In the main repo: `python3 scripts/tts-pack/export.py bakeoff` (or `full`),
