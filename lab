@@ -12,9 +12,10 @@ Everything in one go:
   ./lab go generate --site ../IELTS --engine qwen --voices runs/bakeoff-<time>/voices
   ./lab import runs/generate-<time>/qwen-audio.zip --site ../IELTS [--dry-run]
 
-Inside a Kaggle notebook (attach the private pack dataset first):
-  !./lab here bakeoff [--engines "qwen dia2 moss"]
-  !./lab here generate --engine qwen [--voices DIR]
+Inside a Kaggle notebook (GPU T4 x2, Internet on, secret LAB_PACK_PASSWORD):
+  !git clone -q https://github.com/nabil0x/doshomik-tts-lab && cd doshomik-tts-lab && ./lab here bakeoff
+  !cd doshomik-tts-lab && ./lab here generate --engine qwen [--voices DIR]
+  The packs come from bundles/ in this repo, encrypted (./lab bundle all --site ../IELTS).
 
 Or step by step:
   ./lab pack bakeoff|full --site ../IELTS     export a pack from the site repo (private: test scripts)
@@ -48,6 +49,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PACKS = HERE / "packs"
+BUNDLES = HERE / "bundles"
+PASSWORD_FILE = Path.home() / ".config" / "doshomik-tts-lab" / "pack-password"
+PASSWORD_ENV = "LAB_PACK_PASSWORD"
 RUNS = HERE / "runs"
 BUILD = HERE / ".kaggle-build"
 NOTEBOOK = HERE / "notebooks" / "kaggle.ipynb"
@@ -103,6 +107,83 @@ def kaggle_user() -> str:
 def kaggle(*args: str, capture: bool = False) -> str:
     return run([kaggle_cli() if not DRY else "kaggle", *args], capture=capture, kaggle=True)
 
+
+
+# ── Encrypted bundles (packs committed to this public repo) ──────────
+def get_password(create: bool = False) -> str:
+    """Pack password: $LAB_PACK_PASSWORD, a Kaggle Secret of the same name,
+    ~/.config/doshomik-tts-lab/pack-password, or a prompt."""
+    if os.environ.get(PASSWORD_ENV):
+        return os.environ[PASSWORD_ENV]
+    try:  # Kaggle notebooks: Add-ons > Secrets > LAB_PACK_PASSWORD
+        from kaggle_secrets import UserSecretsClient
+
+        value = UserSecretsClient().get_secret(PASSWORD_ENV)
+        if value:
+            return value
+    except Exception:
+        pass
+    if PASSWORD_FILE.exists():
+        return PASSWORD_FILE.read_text().strip()
+    if create:
+        import secrets
+
+        value = secrets.token_urlsafe(24)
+        PASSWORD_FILE.parent.mkdir(parents=True, exist_ok=True)
+        PASSWORD_FILE.write_text(value + "\n")
+        PASSWORD_FILE.chmod(0o600)
+        say(f"Created a pack password in {PASSWORD_FILE} (keep it; add it on Kaggle as the secret {PASSWORD_ENV})")
+        return value
+    if sys.stdin.isatty():
+        import getpass
+
+        return getpass.getpass("Pack password: ")
+    die(f"No pack password. On Kaggle: Add-ons > Secrets > add {PASSWORD_ENV} and tick it for this notebook "
+        f"(or os.environ['{PASSWORD_ENV}'] = '...' in a cell). Elsewhere: export {PASSWORD_ENV}=...")
+    return ""
+
+
+def _openssl(args: list[str], password: str) -> None:
+    if not shutil.which("openssl"):
+        die("openssl is required for encrypted bundles")
+    proc = subprocess.run(["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "300000", *args, "-pass", f"env:{PASSWORD_ENV}"],
+                          env={**os.environ, PASSWORD_ENV: password}, capture_output=True, text=True)
+    if proc.returncode != 0:
+        die("Wrong pack password, or the bundle is damaged." if "-d" in args else f"openssl failed: {proc.stderr.strip()}")
+
+
+def encrypt_file(src: Path, dst: Path, password: str) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    _openssl(["-salt", "-in", str(src), "-out", str(dst)], password)
+
+
+def decrypt_bundle(bundle: Path, dest_dir: Path) -> Path:
+    """Decrypts bundles/tts-pack-<mode>.zip.enc into dest_dir and returns the pack folder."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = dest_dir / bundle.name.removesuffix(".enc")
+    _openssl(["-d", "-in", str(bundle), "-out", str(zip_path)], get_password())
+    try:
+        with zipfile.ZipFile(zip_path) as z:
+            z.extractall(dest_dir / "pack")
+    except zipfile.BadZipFile:
+        die("Wrong pack password (the decrypted bundle is not a zip).")
+    finally:
+        zip_path.unlink(missing_ok=True)
+    say(f"Decrypted {bundle.name}")
+    return dest_dir / "pack"
+
+
+def cmd_bundle(args):
+    """Pack from the site repo and commit-ready encrypt into bundles/."""
+    password = get_password(create=True)
+    modes = ["bakeoff", "full"] if args.mode == "all" else [args.mode]
+    for mode in modes:
+        cmd_pack(argparse.Namespace(mode=mode, site=args.site))
+        src = PACKS / f"tts-pack-{mode}.zip"
+        dst = BUNDLES / f"tts-pack-{mode}.zip.enc"
+        encrypt_file(src, dst, password)
+        say(f"Encrypted {dst.relative_to(HERE)} ({dst.stat().st_size // 1024} KB)")
+    say("Commit and push bundles/ so Kaggle can use them: git add bundles && git commit -m 'update packs' && git push")
 
 # ── Commands ──────────────────────────────────────────────────
 def cmd_setup(_):
@@ -352,33 +433,50 @@ def cmd_import(args):
     run(cmd, cwd=site)
 
 
-def find_pack(given: str | None) -> str:
+def find_pack(given: str | None, mode: str, workdir: Path) -> str:
+    """--pack, else a pack attached on Kaggle, else the encrypted bundle in this repo, else packs/."""
     if given:
         return given
     import glob
 
-    for pattern in ("/kaggle/input/**/bakeoff.json", "/kaggle/input/**/full.json", "/kaggle/input/**/tts-pack-*.zip", str(PACKS / "tts-pack-*.zip")):
+    name = PACK_FOR[mode]
+    for pattern in (f"/kaggle/input/**/{name}.json", f"/kaggle/input/**/tts-pack-{name}.zip"):
         found = sorted(glob.glob(pattern, recursive=True))
         if found:
             return found[0]
-    die("No pack found. Attach the private pack dataset (Kaggle: Add Input) or pass --pack PATH.")
+    bundle = BUNDLES / f"tts-pack-{name}.zip.enc"
+    if bundle.exists():
+        return str(decrypt_bundle(bundle, workdir))
+    local = PACKS / f"tts-pack-{name}.zip"
+    if local.exists():
+        return str(local)
+    die(f"No {name} pack: no bundles/tts-pack-{name}.zip.enc in this repo and none attached. Run ./lab bundle {name} --site ../IELTS on your computer.")
     return ""
+
+
+def find_voices() -> str:
+    import glob
+
+    dirs = sorted({os.path.dirname(w) for w in glob.glob("/kaggle/input/**/*.wav", recursive=True) if os.path.exists(w[:-4] + ".txt")})
+    return dirs[0] if dirs else ""
 
 
 def cmd_here(args):
     """Run on this machine's GPU (a Kaggle notebook, or any CUDA box)."""
-    pack = find_pack(args.pack)
-    if pack.endswith(".zip"):  # /kaggle/input is read-only: extract into the output folder's parent
-        target = Path(args.out).parent / "pack"
+    workdir = Path(args.out).parent
+    pack = find_pack(args.pack, args.mode, workdir)
+    if pack.endswith(".zip"):  # /kaggle/input is read-only: extract next to the output folder
+        target = workdir / "pack"
         with zipfile.ZipFile(pack) as z:
             z.extractall(target)
         pack = str(target)
+    voices = args.voices or find_voices()
     engines = args.engines if args.mode == "bakeoff" else args.engine
     parts = ["core", "qwen", "whisper"] + [e for e in ("dia2", "moss") if e in engines.split()]
     say(f"Installing: {' '.join(parts)}")
     run(["bash", str(HERE / "scripts" / "setup.sh"), *parts])
     env = {**os.environ, "CANDIDATES": str(args.candidates), "THRESHOLD": str(args.threshold), "ITEMS": args.items or "",
-           "VOICES_FROM": args.voices or "", "RETRIES": str(args.retries or (2 if args.mode == "generate" else 0))}
+           "VOICES_FROM": voices, "RETRIES": str(args.retries or (2 if args.mode == "generate" else 0))}
     script = "bakeoff.sh" if args.mode == "bakeoff" else "generate.sh"
     cmd = ["bash", str(HERE / "scripts" / script), pack, args.out, *engines.split()]
     say(" ".join(cmd))
@@ -421,6 +519,11 @@ def main() -> None:
     p.add_argument("--site", default=os.environ.get("DOSHOMIK_SITE"))
     p.set_defaults(fn=cmd_pack)
 
+    p = sub.add_parser("bundle", help="pack + encrypt into bundles/ (commit it; Kaggle decrypts with the password)")
+    p.add_argument("mode", choices=["bakeoff", "full", "all"])
+    p.add_argument("--site", default=os.environ.get("DOSHOMIK_SITE"))
+    p.set_defaults(fn=cmd_bundle)
+
     p = sub.add_parser("upload")
     p.add_argument("mode", choices=["bakeoff", "full"])
     p.set_defaults(fn=cmd_upload)
@@ -430,7 +533,7 @@ def main() -> None:
     p.set_defaults(fn=cmd_voices_upload)
 
     def run_options(p):
-        p.add_argument("--engines", default="qwen dia2", help='bake-off engines, e.g. "qwen dia2 moss"')
+        p.add_argument("--engines", default="qwen dia2 moss", help='bake-off engines, e.g. "qwen dia2 moss"')
         p.add_argument("--engine", default="qwen", help="generate: engine to use")
         p.add_argument("--candidates", type=int, default=1)
         p.add_argument("--retries", type=int, default=0)

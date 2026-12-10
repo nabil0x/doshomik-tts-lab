@@ -71,20 +71,36 @@ changes before `./lab run` (`./lab doctor` warns you). A full generation
 takes a few hours; split it with `--items` if it nears Kaggle's 12-hour
 limit. The Kaggle account must be phone verified to use GPUs and internet.
 
-## Run inside a Kaggle notebook
+## Run inside a Kaggle notebook (everything bundled)
 
-If you work in a Kaggle notebook instead of your computer, the private site
-repo is not there, so `./lab go` cannot pack. Upload the pack once (from your
-computer: `./lab pack bakeoff --site ../IELTS && ./lab upload bakeoff`, or by
-hand as a private dataset), attach it with **Add Input**, set GPU T4 x2 and
-Internet on, then in a cell:
+The test packs are **in this repo, encrypted** (`bundles/tts-pack-bakeoff.zip.enc`,
+`bundles/tts-pack-full.zip.enc`, AES-256 via `openssl`, PBKDF2 300k). Without
+the password they are unreadable, so the scripts stay private in a public repo.
 
+1. New Kaggle notebook: Accelerator **GPU T4 x2**, Internet **On**.
+2. Add-ons → Secrets → add `LAB_PACK_PASSWORD` and tick it for the notebook.
+3. One cell:
+   ```
+   !git clone -q https://github.com/nabil0x/doshomik-tts-lab && cd doshomik-tts-lab && ./lab here bakeoff
+   ```
+   (or import `notebooks/kaggle.ipynb`, which does the same with settings).
+4. Download `/kaggle/working/bakeoff-results.zip` and open `compare.html`.
+
+`./lab here bakeoff` renders with all three models (`--engines "qwen dia2 moss"`)
+plus the current site audio as a fourth entry. `./lab here generate --engine qwen`
+renders the full pack. Keep these notebooks **private**: their output holds the
+test audio and transcripts.
+
+Updating the bundles (on your computer, next to the site repo):
+
+```bash
+./lab bundle all --site ../IELTS        # re-export both packs and encrypt them
+git add bundles && git commit -m "update packs" && git push
 ```
-!git clone -q https://github.com/nabil0x/doshomik-tts-lab && cd doshomik-tts-lab && ./lab here bakeoff --engines "qwen dia2 moss"
-```
 
-Results: `/kaggle/working/bakeoff-results.zip` (open `compare.html` inside).
-Generate the same way: `./lab here generate --engine qwen` with the full pack attached.
+The password lives in `~/.config/doshomik-tts-lab/pack-password` (created on
+first `./lab bundle`), or comes from `$LAB_PACK_PASSWORD`. Never commit it or
+the plain `packs/` zips (`.gitignore` blocks them).
 
 ## Run on Kaggle by hand
 
