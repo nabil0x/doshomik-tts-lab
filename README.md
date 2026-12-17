@@ -1,5 +1,7 @@
 # doshomik-tts-lab
 
+**Project page:** [tools.glyphsmith.dev/doshomik-tts-lab](https://tools.glyphsmith.dev/doshomik-tts-lab), part of [Glyphsmith](https://glyphsmith.dev/), the research and engineering practice of Ann Naser Nabil.
+
 Scripts to render, check and compare **open text-to-speech models** for the
 listening tests and the speaking examiner ("Dot") of Doshomik IELTS. Built to
 run on a free Kaggle GPU (T4 x2), and locally on any CUDA machine.
